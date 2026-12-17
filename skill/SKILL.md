@@ -1,6 +1,6 @@
 ---
 name: snag
-description: "Required step whenever something outside your task slows or blocks you, even after you work around it: disk or inode full, a command, package or tool missing or the wrong version, broken setup, config or env vars, expected files, data or credentials missing, network, auth or permission failures, or docs and instructions that turned out wrong. Run `snag report` once per problem, then continue. Not for bugs in the code you were asked to change."
+description: "Use when anything outside your task blocks or slows you (disk, missing tool, broken setup, missing data, network, auth, wrong docs), even if you worked around it: run snag report, then continue."
 ---
 
 # snag: report what got in your way
