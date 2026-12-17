@@ -1,6 +1,6 @@
 ---
 name: snag
-description: "Report environment problems to the fleet's central issue log with the `snag` CLI. Use whenever you hit or work around a disk, missing tool, broken setup, missing data, network, auth or wrong-docs problem that is not part of the task itself, even if your workaround succeeded."
+description: "Required step whenever something outside your task slows or blocks you, even after you work around it: disk or inode full, a command, package or tool missing or the wrong version, broken setup, config or env vars, expected files, data or credentials missing, network, auth or permission failures, or docs and instructions that turned out wrong. Run `snag report` once per problem, then continue. Not for bugs in the code you were asked to change."
 ---
 
 # snag: report what got in your way
