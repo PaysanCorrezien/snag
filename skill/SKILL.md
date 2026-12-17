@@ -23,6 +23,7 @@ snag report "<short, stable title>" -k <disk|tool|setup|data|network|auth|docs|o
   "uv failed at 14:02"). Same title and kind = same issue; repeats are counted.
 - Host, agent, thread, directory and repo are added automatically.
 - Never put secrets in a report. Obvious tokens are masked, but don't rely on it.
+- `snag log` shows recent reports and the device each came from (`--host <name>` to filter).
 - `snag ls` lists open issues and `snag show <id>` shows one. Check them when you
   suspect a known problem; the workaround may already be there.
 - Mark an issue fixed with `snag resolve <id> -m "<fix>"` only after you fixed the root

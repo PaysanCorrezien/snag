@@ -63,6 +63,10 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
     let json_body = || serde_json::from_str::<Value>(if body.is_empty() { "{}" } else { &body }).map_err(bad);
     match (req.method(), parts.as_slice()) {
         (Method::Post, ["report"]) => report(c, &json_body()?).map_err(bad),
+        (Method::Get, ["log"]) => {
+            let limit = q("limit").and_then(|l| l.parse().ok()).unwrap_or(30);
+            log(c, q("host").as_deref(), limit).map_err(bad)
+        }
         (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref()).map_err(bad),
         (Method::Get, ["issues", id]) => show(c, id.parse().map_err(bad)?),
         (Method::Post, ["issues", id, "resolve"]) => {
@@ -149,6 +153,22 @@ pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>) -> rusqlit
     Ok(Value::Array(rows.collect::<Result<_, _>>()?))
 }
 
+/// Every report, newest first, with the device it came from.
+pub fn log(c: &Connection, host: Option<&str>, limit: i64) -> rusqlite::Result<Value> {
+    let mut st = c.prepare(
+        "SELECT o.issue_id, o.at, o.host, o.agent, o.thread, o.repo, o.detail, o.workaround, i.kind, i.title, i.status
+         FROM occurrences o JOIN issues i ON i.id = o.issue_id
+         WHERE (?1 IS NULL OR o.host = ?1) ORDER BY o.at DESC, o.id DESC LIMIT ?2",
+    )?;
+    let rows = st.query_map(params![host, limit.clamp(1, 1000)], |r| {
+        let o = |i| r.get::<_, Option<String>>(i);
+        Ok(json!({"id": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)?, "host": o(2)?, "agent": o(3)?,
+            "thread": o(4)?, "repo": o(5)?, "detail": o(6)?, "workaround": o(7)?,
+            "kind": r.get::<_, String>(8)?, "title": r.get::<_, String>(9)?, "status": r.get::<_, String>(10)?}))
+    })?;
+    Ok(Value::Array(rows.collect::<Result<_, _>>()?))
+}
+
 pub fn show(c: &Connection, id: i64) -> RouteRes {
     let issue = c
         .query_row(
@@ -199,6 +219,9 @@ mod tests {
         let d = report(&c, &json!({"title": "disk full 90% on /", "kind": "disk"})).unwrap();
         assert_ne!(d["id"], a["id"]);
         assert_eq!(show(&c, a["id"].as_i64().unwrap()).unwrap()["occurrences"].as_array().unwrap().len(), 2);
+        let feed = log(&c, None, 10).unwrap();
+        assert_eq!(feed.as_array().unwrap().len(), 3);
+        assert_eq!(log(&c, Some("gpu"), 10).unwrap()[0]["host"], "gpu");
     }
 
     #[test]

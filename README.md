@@ -8,6 +8,8 @@ One binary is both the client and the server.
 
 ```sh
 snag report "uv not on PATH in Codex shells" -k tool -d "uv: command not found" -w "used pip"
+snag log                    # recent reports: when, which device, agent, thread
+snag log --host gpu         # only reports from gpu
 snag ls                     # open issues, most recent first, with count and hosts
 snag ls --all --host gpu    # include resolved; only issues seen on gpu
 snag show 12                # every occurrence: host, agent, thread, repo, detail, workaround
@@ -49,7 +51,7 @@ and `~/.claude/skills/snag/`.
 ## API
 
 Bearer token on everything except `GET /health`. `POST /report`, `GET /issues?status=open|resolved|all&host=`,
-`GET /issues/<id>`, `POST /issues/<id>/resolve {"note"}`. SQLite storage.
+`GET /log?host=&limit=`, `GET /issues/<id>`, `POST /issues/<id>/resolve {"note"}`. SQLite storage.
 
 ## License
 

@@ -36,6 +36,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Feed of recent reports with the device, agent and thread each came from
+    Log {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one issue with every occurrence
     Show {
         id: i64,
@@ -72,6 +81,7 @@ fn main() {
             Ok(())
         }
         Cmd::Ls { all, host, json } => client::ls(cli.url, cli.token, all, host, json),
+        Cmd::Log { host, limit, json } => client::log(cli.url, cli.token, host, limit, json),
         Cmd::Show { id, json } => client::show(cli.url, cli.token, id, json),
         Cmd::Resolve { id, message } => client::resolve(cli.url, cli.token, id, message),
     };

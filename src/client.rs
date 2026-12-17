@@ -157,6 +157,42 @@ pub fn ls(url: Option<String>, token: Option<String>, all: bool, host: Option<St
     Ok(())
 }
 
+pub fn log(url: Option<String>, token: Option<String>, host: Option<String>, limit: u32, as_json: bool) -> Res {
+    let api = Api::new(url, token)?;
+    flush(&api);
+    let mut path = format!("/log?limit={limit}");
+    if let Some(h) = host {
+        path.push_str(&format!("&host={h}"));
+    }
+    let v = api.call("GET", &path, None)?;
+    if as_json {
+        println!("{v}");
+        return Ok(());
+    }
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("-").to_string();
+    for o in v.as_array().cloned().unwrap_or_default() {
+        let resolved = if o["status"] == "resolved" { " [resolved]" } else { "" };
+        println!(
+            "{:>4} ago  {:<16} #{:<4} {:<8} {}{}",
+            ago(o["at"].as_i64().unwrap_or(0)),
+            s(&o, "host"),
+            o["id"],
+            s(&o, "kind"),
+            s(&o, "title"),
+            resolved
+        );
+        let mut ctx = vec![s(&o, "agent")];
+        if o["repo"].is_string() {
+            ctx.push(s(&o, "repo"));
+        }
+        if o["thread"].is_string() {
+            ctx.push(format!("thread {}", s(&o, "thread")));
+        }
+        println!("{:10}{}", "", ctx.join(" · "));
+    }
+    Ok(())
+}
+
 pub fn show(url: Option<String>, token: Option<String>, id: i64, as_json: bool) -> Res {
     let v = Api::new(url, token)?.call("GET", &format!("/issues/{id}"), None)?;
     if as_json {
