@@ -1,0 +1,209 @@
+use crate::util::{fingerprint, now, Res};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::io::Read;
+use tiny_http::{Header, Method, Request, Response, Server};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS issues(
+  id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open', count INTEGER NOT NULL DEFAULT 1,
+  first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT);
+CREATE INDEX IF NOT EXISTS issues_fp ON issues(fingerprint, status);
+CREATE TABLE IF NOT EXISTS occurrences(
+  id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id), at INTEGER NOT NULL,
+  host TEXT, agent TEXT, thread TEXT, cwd TEXT, repo TEXT, detail TEXT, workaround TEXT);
+CREATE INDEX IF NOT EXISTS occ_issue ON occurrences(issue_id);
+";
+
+pub fn open(db: &str) -> Res<Connection> {
+    let c = Connection::open(db).map_err(|e| e.to_string())?;
+    c.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    c.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
+    Ok(c)
+}
+
+pub fn serve(listen: &str, db: &str, token: &str) -> Res {
+    let conn = open(db)?;
+    let server = Server::http(listen).map_err(|e| e.to_string())?;
+    eprintln!("snag: listening on http://{listen}, db {db}");
+    let auth = format!("Bearer {token}");
+    for mut req in server.incoming_requests() {
+        let (status, body) = if req.url() == "/health" {
+            (200, json!({"ok": true}))
+        } else if !req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth) {
+            (401, json!({"error": "unauthorized"}))
+        } else {
+            match route(&conn, &mut req) {
+                Ok(v) => (200, v),
+                Err((code, e)) => (code, json!({"error": e})),
+            }
+        };
+        let resp = Response::from_string(body.to_string())
+            .with_status_code(status)
+            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
+        let _ = req.respond(resp);
+    }
+    Ok(())
+}
+
+type RouteRes = Result<Value, (u16, String)>;
+
+fn bad<E: ToString>(e: E) -> (u16, String) {
+    (400, e.to_string())
+}
+
+fn route(c: &Connection, req: &mut Request) -> RouteRes {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(decode);
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let mut body = String::new();
+    req.as_reader().take(1 << 20).read_to_string(&mut body).map_err(bad)?;
+    let json_body = || serde_json::from_str::<Value>(if body.is_empty() { "{}" } else { &body }).map_err(bad);
+    match (req.method(), parts.as_slice()) {
+        (Method::Post, ["report"]) => report(c, &json_body()?).map_err(bad),
+        (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref()).map_err(bad),
+        (Method::Get, ["issues", id]) => show(c, id.parse().map_err(bad)?),
+        (Method::Post, ["issues", id, "resolve"]) => {
+            let note = json_body()?["note"].as_str().map(String::from);
+            let n = c
+                .execute(
+                    "UPDATE issues SET status='resolved', resolved_at=?2, resolution=?3 WHERE id=?1",
+                    params![id.parse::<i64>().map_err(bad)?, now(), note],
+                )
+                .map_err(bad)?;
+            if n == 0 { Err((404, "no such issue".into())) } else { Ok(json!({"ok": true})) }
+        }
+        _ => Err((404, "not found".into())),
+    }
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            x => out.push(x),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
+    let s = |k: &str| r[k].as_str().map(String::from);
+    let title = s("title").unwrap_or_default();
+    let kind = s("kind").unwrap_or_else(|| "other".into());
+    let at = r["at"].as_i64().unwrap_or_else(now);
+    let fp = fingerprint(&kind, &title);
+    let existing: Option<i64> = c
+        .query_row("SELECT id FROM issues WHERE fingerprint=?1 AND status='open'", [&fp], |r| r.get(0))
+        .optional()?;
+    let (id, new) = match existing {
+        Some(id) => {
+            c.execute("UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2) WHERE id=?1", params![id, at])?;
+            (id, false)
+        }
+        None => {
+            c.execute(
+                "INSERT INTO issues(fingerprint, kind, title, first_seen, last_seen) VALUES(?1,?2,?3,?4,?4)",
+                params![fp, kind, title, at],
+            )?;
+            (c.last_insert_rowid(), true)
+        }
+    };
+    c.execute(
+        "INSERT INTO occurrences(issue_id, at, host, agent, thread, cwd, repo, detail, workaround)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![id, at, s("host"), s("agent"), s("thread"), s("cwd"), s("repo"), s("detail"), s("workaround")],
+    )?;
+    let count: i64 = c.query_row("SELECT count FROM issues WHERE id=?1", [id], |r| r.get(0))?;
+    Ok(json!({"id": id, "new": new, "count": count}))
+}
+
+pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>) -> rusqlite::Result<Value> {
+    let mut st = c.prepare(
+        "SELECT i.id, i.kind, i.title, i.status, i.count, i.first_seen, i.last_seen,
+                (SELECT group_concat(DISTINCT o.host) FROM occurrences o WHERE o.issue_id=i.id)
+         FROM issues i
+         WHERE (?1 = 'all' OR i.status = ?1)
+           AND (?2 IS NULL OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id AND o.host=?2))
+         ORDER BY i.last_seen DESC LIMIT 200",
+    )?;
+    let rows = st.query_map(params![status.unwrap_or("open"), host], |r| {
+        Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?,
+            "status": r.get::<_, String>(3)?, "count": r.get::<_, i64>(4)?, "first_seen": r.get::<_, i64>(5)?,
+            "last_seen": r.get::<_, i64>(6)?, "hosts": r.get::<_, Option<String>>(7)?}))
+    })?;
+    Ok(Value::Array(rows.collect::<Result<_, _>>()?))
+}
+
+pub fn show(c: &Connection, id: i64) -> RouteRes {
+    let issue = c
+        .query_row(
+            "SELECT kind, title, status, count, first_seen, last_seen, resolution FROM issues WHERE id=?1",
+            [id],
+            |r| {
+                Ok(json!({"id": id, "kind": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?,
+                    "status": r.get::<_, String>(2)?, "count": r.get::<_, i64>(3)?, "first_seen": r.get::<_, i64>(4)?,
+                    "last_seen": r.get::<_, i64>(5)?, "resolution": r.get::<_, Option<String>>(6)?}))
+            },
+        )
+        .optional()
+        .map_err(bad)?
+        .ok_or((404, "no such issue".to_string()))?;
+    let mut st = c
+        .prepare("SELECT at, host, agent, thread, cwd, repo, detail, workaround FROM occurrences WHERE issue_id=?1 ORDER BY at DESC LIMIT 50")
+        .map_err(bad)?;
+    let occ = st
+        .query_map([id], |r| {
+            Ok(json!({"at": r.get::<_, i64>(0)?, "host": r.get::<_, Option<String>>(1)?, "agent": r.get::<_, Option<String>>(2)?,
+                "thread": r.get::<_, Option<String>>(3)?, "cwd": r.get::<_, Option<String>>(4)?, "repo": r.get::<_, Option<String>>(5)?,
+                "detail": r.get::<_, Option<String>>(6)?, "workaround": r.get::<_, Option<String>>(7)?}))
+        })
+        .map_err(bad)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(bad)?;
+    let mut issue = issue;
+    issue["occurrences"] = Value::Array(occ);
+    Ok(issue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_problem_dedupes_and_resolved_reopens_fresh() {
+        let c = open(":memory:").unwrap();
+        let a = report(&c, &json!({"title": "disk full 97% on /", "kind": "disk", "host": "gpu"})).unwrap();
+        let b = report(&c, &json!({"title": "Disk full 99% on /", "kind": "disk", "host": "homebot"})).unwrap();
+        assert_eq!(a["id"], b["id"]);
+        assert_eq!(b["count"], 2);
+        assert_eq!(b["new"], false);
+        let l = list(&c, None, Some("homebot")).unwrap();
+        assert_eq!(l.as_array().unwrap().len(), 1);
+        assert_eq!(l[0]["hosts"], "gpu,homebot");
+        c.execute("UPDATE issues SET status='resolved'", []).unwrap();
+        let d = report(&c, &json!({"title": "disk full 90% on /", "kind": "disk"})).unwrap();
+        assert_ne!(d["id"], a["id"]);
+        assert_eq!(show(&c, a["id"].as_i64().unwrap()).unwrap()["occurrences"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn decode_query() {
+        assert_eq!(decode("a%20b+c%2F"), "a b c/");
+        assert_eq!(decode("100%"), "100%");
+    }
+}

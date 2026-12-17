@@ -1,0 +1,56 @@
+# snag
+
+A central log of the environment problems coding agents hit across a fleet: disk full,
+missing tools, broken setup, missing data. Agents keep working around them; `snag`
+makes sure each one is reported once, counted when it repeats, and visible in one place.
+
+One binary is both the client and the server.
+
+```sh
+snag report "uv not on PATH in Codex shells" -k tool -d "uv: command not found" -w "used pip"
+snag ls                     # open issues, most recent first, with count and hosts
+snag ls --all --host gpu    # include resolved; only issues seen on gpu
+snag show 12                # every occurrence: host, agent, thread, repo, detail, workaround
+snag resolve 12 -m "added uv to base profile"
+snag serve --listen 100.x.y.z:7377 --db /var/lib/snag/snag.db   # the server
+```
+
+- **Never blocks the agent.** `report` always exits 0. If the server is unreachable the
+  report goes to `spool.jsonl` in the config directory and is sent by the next `snag` call.
+- **Dedupe.** Same kind + same title, ignoring case, numbers and punctuation, is the same
+  open issue; repeats increase its count. A report after an issue was resolved opens a new one.
+- **Context added automatically:** short hostname, agent (`AI_AGENT`, Claude Code, Codex),
+  thread (`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`), cwd and git origin.
+  Override with `SNAG_HOST`, `SNAG_AGENT`, `SNAG_THREAD`.
+- **Secrets.** Obvious tokens (`token=`, `Bearer`, `ghp_`, `sk-`, `AKIA`…) are masked before
+  sending. It is best effort; the skill tells agents not to include secrets.
+
+## Setup
+
+Server (one host, plain HTTP: bind it to a Tailscale or other private address only):
+
+```sh
+SNAG_TOKEN_FILE=/run/secrets/snag-token snag serve --listen 100.x.y.z:7377 --db /var/lib/snag/snag.db
+```
+
+Each client host, once:
+
+```sh
+snag login http://100.x.y.z:7377 --token <token>
+```
+
+Settings resolve as flags (`--url --token`), then `SNAG_URL` / `SNAG_TOKEN` (each also as
+`*_FILE`), then `config.json` (mode 0600) in `~/.config/snag`, `~/Library/Application Support/snag`
+or `%APPDATA%\snag`.
+
+Install the agent skill from [`skill/SKILL.md`](skill/SKILL.md) into `~/.agents/skills/snag/`
+and `~/.claude/skills/snag/`.
+
+## API
+
+Bearer token on everything except `GET /health`. `POST /report`, `GET /issues?status=open|resolved|all&host=`,
+`GET /issues/<id>`, `POST /issues/<id>/resolve {"note"}`. SQLite storage.
+
+## License
+
+MIT

@@ -1,0 +1,82 @@
+mod client;
+mod server;
+mod util;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "snag", version, about = "Record environment issues agents hit, in one central fleet log")]
+struct Cli {
+    #[arg(long, global = true, help = "Server URL (or SNAG_URL)")]
+    url: Option<String>,
+    #[arg(long, global = true, help = "API token (or SNAG_TOKEN / SNAG_TOKEN_FILE)")]
+    token: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Report an issue you hit or worked around. Never fails: queues locally if the server is down.
+    Report {
+        title: String,
+        #[arg(short, long, default_value = "other", help = "disk|tool|setup|data|network|auth|docs|other")]
+        kind: String,
+        #[arg(short, long, help = "What happened (error text, command)")]
+        detail: Option<String>,
+        #[arg(short, long, help = "How you worked around it")]
+        workaround: Option<String>,
+    },
+    /// List issues (open by default), most recent first
+    Ls {
+        #[arg(short, long)]
+        all: bool,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one issue with every occurrence
+    Show {
+        id: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark an issue fixed
+    Resolve {
+        id: i64,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Save server URL and token for this machine
+    Login { url: String, #[arg(long)] token: String },
+    /// Run the central server
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7377")]
+        listen: String,
+        #[arg(long, default_value = "snag.db")]
+        db: String,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Cmd::Serve { listen, db } => match util::resolve_token(cli.token) {
+            Some(t) => server::serve(&listen, &db, &t),
+            None => Err("serve needs --token, SNAG_TOKEN or SNAG_TOKEN_FILE".into()),
+        },
+        Cmd::Login { url, token } => client::login(&url, &token),
+        Cmd::Report { title, kind, detail, workaround } => {
+            client::report(cli.url, cli.token, title, kind, detail, workaround);
+            Ok(())
+        }
+        Cmd::Ls { all, host, json } => client::ls(cli.url, cli.token, all, host, json),
+        Cmd::Show { id, json } => client::show(cli.url, cli.token, id, json),
+        Cmd::Resolve { id, message } => client::resolve(cli.url, cli.token, id, message),
+    };
+    if let Err(e) = res {
+        eprintln!("snag: {e}");
+        std::process::exit(1);
+    }
+}
