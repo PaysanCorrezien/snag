@@ -61,7 +61,7 @@ enum Cmd {
     Login { url: String, #[arg(long)] token: String },
     /// Run the central server
     Serve {
-        #[arg(long, default_value = "127.0.0.1:7377")]
+        #[arg(long, default_value = "127.0.0.1:8377")]
         listen: String,
         #[arg(long, default_value = "snag.db")]
         db: String,

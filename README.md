@@ -14,7 +14,7 @@ snag ls                     # open issues, most recent first, with count and hos
 snag ls --all --host gpu    # include resolved; only issues seen on gpu
 snag show 12                # every occurrence: host, agent, thread, repo, detail, workaround
 snag resolve 12 -m "added uv to base profile"
-snag serve --listen 100.x.y.z:7377 --db /var/lib/snag/snag.db   # the server
+snag serve --listen 100.x.y.z:8377 --db /var/lib/snag/snag.db   # the server
 ```
 
 - **Never blocks the agent.** `report` always exits 0. If the server is unreachable the
@@ -32,13 +32,13 @@ snag serve --listen 100.x.y.z:7377 --db /var/lib/snag/snag.db   # the server
 Server (one host, plain HTTP: bind it to a Tailscale or other private address only):
 
 ```sh
-SNAG_TOKEN_FILE=/run/secrets/snag-token snag serve --listen 100.x.y.z:7377 --db /var/lib/snag/snag.db
+SNAG_TOKEN_FILE=/run/secrets/snag-token snag serve --listen 100.x.y.z:8377 --db /var/lib/snag/snag.db
 ```
 
 Each client host, once:
 
 ```sh
-snag login http://100.x.y.z:7377 --token <token>
+snag login http://100.x.y.z:8377 --token <token>
 ```
 
 Settings resolve as flags (`--url --token`), then `SNAG_URL` / `SNAG_TOKEN` (each also as
