@@ -49,12 +49,12 @@ Install the agent skill from [`skill/SKILL.md`](skill/SKILL.md) into `~/.agents/
 and `~/.claude/skills/snag/`.
 
 Open the server address in a browser to view issues, recent reports and analysis, filter by
-host or kind, and resolve issues with a note. Enter the server token to connect; it is kept
-in the browser tab session. The page shows the latest 200 open issues and 1,000 reports.
+host or kind, and resolve issues with a note. The viewer needs no token: bind the server only
+to a trusted private network. The page shows the latest 200 open issues and 1,000 reports.
 
 ## API
 
-Bearer token on the API except `GET /health`; the viewer HTML at `GET /` is public. `POST /report`, `GET /issues?status=open|resolved|all&host=`,
+Bearer token on the existing API except `GET /health`. The viewer and its `/ui/` endpoints do not require a token. `POST /report`, `GET /issues?status=open|resolved|all&host=`,
 `GET /log?host=&limit=`, `GET /issues/<id>`, `POST /issues/<id>/resolve {"note"}`. SQLite storage.
 
 ## License

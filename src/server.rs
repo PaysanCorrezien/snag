@@ -40,7 +40,7 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
         }
         let (status, body) = if req.url() == "/health" {
             (200, json!({"ok": true}))
-        } else if !req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth) {
+        } else if !viewer_request(&req) && !req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth) {
             (401, json!({"error": "unauthorized"}))
         } else {
             match route(&conn, &mut req) {
@@ -56,6 +56,22 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
     Ok(())
 }
 
+fn viewer_request(req: &Request) -> bool {
+    let path = req.url().split('?').next().unwrap_or("");
+    let header = req.headers().iter().any(|h| h.field.equiv("X-Snag-Viewer") && h.value.as_str() == "1");
+    viewer_allowed(req.method(), path, header)
+}
+
+fn viewer_allowed(method: &Method, path: &str, header: bool) -> bool {
+    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+    let allowed = match (method, parts.as_slice()) {
+        (Method::Get, ["ui", "issues"] | ["ui", "issues", _] | ["ui", "log"] | ["ui", "analysis"]) => true,
+        (Method::Post, ["ui", "issues", _, "resolve"]) => true,
+        _ => false,
+    };
+    allowed && header
+}
+
 type RouteRes = Result<Value, (u16, String)>;
 
 fn bad<E: ToString>(e: E) -> (u16, String) {
@@ -66,6 +82,7 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(decode);
+    let path = path.strip_prefix("/ui/").unwrap_or(path);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let mut body = String::new();
     req.as_reader().take(1 << 20).read_to_string(&mut body).map_err(bad)?;
@@ -261,6 +278,15 @@ mod tests {
         assert_ne!(first["id"], other["id"]);
         let different_kind = report(&c, &json!({"kind":"tool", "title":"cargo registry download timed out"})).unwrap();
         assert_ne!(first["id"], different_kind["id"]);
+    }
+
+    #[test]
+    fn viewer_access_is_limited_to_viewer_routes_and_header() {
+        assert!(viewer_allowed(&Method::Get, "/ui/issues", true));
+        assert!(viewer_allowed(&Method::Post, "/ui/issues/1/resolve", true));
+        assert!(!viewer_allowed(&Method::Get, "/ui/issues", false));
+        assert!(!viewer_allowed(&Method::Post, "/ui/report", true));
+        assert!(!viewer_allowed(&Method::Get, "/issues", true));
     }
 
     #[test]
