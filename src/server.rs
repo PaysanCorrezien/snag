@@ -29,10 +29,15 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
     eprintln!("snag: listening on http://{listen}, db {db}");
     let auth = format!("Bearer {token}");
     for mut req in server.incoming_requests() {
-        if req.method() == &Method::Get && req.url() == "/" {
-            let response = Response::from_string(include_str!("viewer.html"))
-                .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
-                .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'").unwrap())
+        if req.method() == &Method::Get && (req.url() == "/" || req.url() == "/viewer.css") {
+            let (body, content_type) = if req.url() == "/viewer.css" {
+                (include_str!("fleet-live.css"), "text/css; charset=utf-8")
+            } else {
+                (include_str!("viewer.html"), "text/html; charset=utf-8")
+            };
+            let response = Response::from_string(body)
+                .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
+                .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'").unwrap())
                 .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
                 .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
             let _ = req.respond(response);
