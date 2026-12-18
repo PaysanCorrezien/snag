@@ -31,7 +31,7 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
     for mut req in server.incoming_requests() {
         if req.method() == &Method::Get && (req.url() == "/" || req.url() == "/viewer.css") {
             let (body, content_type) = if req.url() == "/viewer.css" {
-                (include_str!("fleet-live.css"), "text/css; charset=utf-8")
+                (include_str!("viewer.css"), "text/css; charset=utf-8")
             } else {
                 (include_str!("viewer.html"), "text/html; charset=utf-8")
             };
