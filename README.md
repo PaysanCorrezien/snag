@@ -48,9 +48,9 @@ or `%APPDATA%\snag`.
 Install the agent skill from [`skill/SKILL.md`](skill/SKILL.md) into `~/.agents/skills/snag/`
 and `~/.claude/skills/snag/`.
 
-Open the server address in a browser to view issues, recent reports and analysis, filter by
-host or kind, and resolve issues with a note. The viewer needs no token: bind the server only
-to a trusted private network. The page shows the latest 200 open issues and 1,000 reports.
+Open the server address in a browser for a read-only list of issues, most recent first, with
+search. Agents get the same with `snag ls <query>`. The viewer needs no token: bind the server
+only to a trusted private network. It shows the latest 200 matching issues.
 
 ## API
 

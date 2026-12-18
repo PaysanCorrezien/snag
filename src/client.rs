@@ -125,12 +125,15 @@ pub fn report(url: Option<String>, token: Option<String>, title: String, kind: S
     }
 }
 
-pub fn ls(url: Option<String>, token: Option<String>, all: bool, host: Option<String>, as_json: bool) -> Res {
+pub fn ls(url: Option<String>, token: Option<String>, query: Option<String>, all: bool, host: Option<String>, as_json: bool) -> Res {
     let api = Api::new(url, token)?;
     flush(&api);
     let mut path = format!("/issues?status={}", if all { "all" } else { "open" });
     if let Some(h) = host {
         path.push_str(&format!("&host={h}"));
+    }
+    if let Some(q) = query {
+        path.push_str(&format!("&q={}", enc(&q)));
     }
     let v = api.call("GET", &path, None)?;
     if as_json {
@@ -241,4 +244,13 @@ pub fn login(url: &str, token: &str) -> Res {
     api.call("GET", "/issues?status=open", None)?;
     println!("snag: logged in to {url} ({})", path.display());
     Ok(())
+}
+
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }

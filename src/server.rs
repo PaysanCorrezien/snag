@@ -70,8 +70,7 @@ fn viewer_request(req: &Request) -> bool {
 fn viewer_allowed(method: &Method, path: &str, header: bool) -> bool {
     let parts: Vec<_> = path.trim_matches('/').split('/').collect();
     let allowed = match (method, parts.as_slice()) {
-        (Method::Get, ["ui", "issues"] | ["ui", "issues", _] | ["ui", "log"] | ["ui", "analysis"]) => true,
-        (Method::Post, ["ui", "issues", _, "resolve"]) => true,
+        (Method::Get, ["ui", "issues"] | ["ui", "issues", _]) => true,
         _ => false,
     };
     allowed && header
@@ -98,8 +97,7 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
             let limit = q("limit").and_then(|l| l.parse().ok()).unwrap_or(30);
             log(c, q("host").as_deref(), limit).map_err(bad)
         }
-        (Method::Get, ["analysis"]) => analysis(c).map_err(bad),
-        (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref()).map_err(bad),
+        (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref(), q("q").as_deref()).map_err(bad),
         (Method::Get, ["issues", id]) => show(c, id.parse().map_err(bad)?),
         (Method::Post, ["issues", id, "resolve"]) => {
             let note = json_body()?["note"].as_str().map(String::from);
@@ -175,26 +173,18 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     Ok(json!({"id": id, "new": new, "count": count}))
 }
 
-pub fn analysis(c: &Connection) -> rusqlite::Result<Value> {
-    let (open, recurring, new_week): (i64, i64, i64) = c.query_row(
-        "SELECT count(*), coalesce(sum(count > 1),0), coalesce(sum(first_seen >= ?1),0) FROM issues WHERE status='open'",
-        [now() - 7 * 86400], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let mut st = c.prepare("SELECT host, count(*) FROM occurrences WHERE host IS NOT NULL AND host != '' GROUP BY host ORDER BY count(*) DESC")?;
-    let hosts = st.query_map([], |r| Ok(json!({"host":r.get::<_, String>(0)?, "count":r.get::<_, i64>(1)?})))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"open":open,"recurring":recurring,"new_week":new_week,"hosts":hosts}))
-}
-
-pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>) -> rusqlite::Result<Value> {
+pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>, search: Option<&str>) -> rusqlite::Result<Value> {
     let mut st = c.prepare(
         "SELECT i.id, i.kind, i.title, i.status, i.count, i.first_seen, i.last_seen,
                 (SELECT group_concat(DISTINCT o.host) FROM occurrences o WHERE o.issue_id=i.id)
          FROM issues i
          WHERE (?1 = 'all' OR i.status = ?1)
            AND (?2 IS NULL OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id AND o.host=?2))
+           AND (?3 IS NULL OR i.title LIKE ?3 OR i.kind LIKE ?3 OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id
+                AND (o.detail LIKE ?3 OR o.workaround LIKE ?3 OR o.repo LIKE ?3 OR o.host LIKE ?3)))
          ORDER BY i.last_seen DESC LIMIT 200",
     )?;
-    let rows = st.query_map(params![status.unwrap_or("open"), host], |r| {
+    let rows = st.query_map(params![status.unwrap_or("open"), host, search.filter(|s| !s.is_empty()).map(|s| format!("%{s}%"))], |r| {
         Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?,
             "status": r.get::<_, String>(3)?, "count": r.get::<_, i64>(4)?, "first_seen": r.get::<_, i64>(5)?,
             "last_seen": r.get::<_, i64>(6)?, "hosts": r.get::<_, Option<String>>(7)?}))
@@ -261,7 +251,7 @@ mod tests {
         assert_eq!(a["id"], b["id"]);
         assert_eq!(b["count"], 2);
         assert_eq!(b["new"], false);
-        let l = list(&c, None, Some("homebot")).unwrap();
+        let l = list(&c, None, Some("homebot"), None).unwrap();
         assert_eq!(l.as_array().unwrap().len(), 1);
         assert_eq!(l[0]["hosts"], "gpu,homebot");
         c.execute("UPDATE issues SET status='resolved'", []).unwrap();
@@ -288,7 +278,7 @@ mod tests {
     #[test]
     fn viewer_access_is_limited_to_viewer_routes_and_header() {
         assert!(viewer_allowed(&Method::Get, "/ui/issues", true));
-        assert!(viewer_allowed(&Method::Post, "/ui/issues/1/resolve", true));
+        assert!(!viewer_allowed(&Method::Post, "/ui/issues/1/resolve", true));
         assert!(!viewer_allowed(&Method::Get, "/ui/issues", false));
         assert!(!viewer_allowed(&Method::Post, "/ui/report", true));
         assert!(!viewer_allowed(&Method::Get, "/issues", true));

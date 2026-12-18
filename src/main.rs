@@ -29,6 +29,8 @@ enum Cmd {
     },
     /// List issues (open by default), most recent first
     Ls {
+        #[arg(help = "Search title, kind, detail, workaround, repo, host")]
+        query: Option<String>,
         #[arg(short, long)]
         all: bool,
         #[arg(long)]
@@ -80,7 +82,7 @@ fn main() {
             client::report(cli.url, cli.token, title, kind, detail, workaround);
             Ok(())
         }
-        Cmd::Ls { all, host, json } => client::ls(cli.url, cli.token, all, host, json),
+        Cmd::Ls { query, all, host, json } => client::ls(cli.url, cli.token, query, all, host, json),
         Cmd::Log { host, limit, json } => client::log(cli.url, cli.token, host, limit, json),
         Cmd::Show { id, json } => client::show(cli.url, cli.token, id, json),
         Cmd::Resolve { id, message } => client::resolve(cli.url, cli.token, id, message),
