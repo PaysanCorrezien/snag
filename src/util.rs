@@ -80,6 +80,18 @@ pub fn fingerprint(kind: &str, title: &str) -> String {
     out.trim_end().to_string()
 }
 
+pub fn similar_title(a: &str, b: &str) -> bool {
+    fn words(s: &str) -> std::collections::BTreeSet<String> {
+        let normalized = fingerprint("", &s.to_lowercase().replace("timed out", "timeout"));
+        normalized.split_whitespace().filter(|w| w.len() > 2 && !matches!(*w,
+            "the" | "and" | "for" | "with" | "from" | "this" | "that" | "when" | "was" | "are" | "failed" | "failure" | "error"))
+            .map(|w| w.to_string()).collect()
+    }
+    let (a, b) = (words(a), words(b));
+    let common = a.intersection(&b).count();
+    common >= 3 && common * 5 >= a.len().max(b.len()) * 4
+}
+
 const SECRET_PREFIXES: &[&str] = &[
     "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "sk-", "xoxb-", "xoxp-", "AKIA", "AIza", "glpat-", "eyJ",
 ];
@@ -125,6 +137,13 @@ mod tests {
     fn fingerprint_ignores_numbers_case_punctuation() {
         assert_eq!(fingerprint("disk", "Disk full: 98% on /nix"), fingerprint("DISK", "disk full  99% on /nix!"));
         assert_ne!(fingerprint("disk", "disk full"), fingerprint("tool", "disk full"));
+    }
+
+    #[test]
+    fn similarity_requires_substantial_shared_terms() {
+        assert!(similar_title("cargo registry download timeout", "cargo registry download timed out"));
+        assert!(!similar_title("cargo registry download timeout", "cargo registry authentication denied"));
+        assert!(!similar_title("disk full", "disk full on gpu"));
     }
 
     #[test]

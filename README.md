@@ -19,8 +19,8 @@ snag serve --listen 100.x.y.z:8377 --db /var/lib/snag/snag.db   # the server
 
 - **Never blocks the agent.** `report` always exits 0. If the server is unreachable the
   report goes to `spool.jsonl` in the config directory and is sent by the next `snag` call.
-- **Dedupe.** Same kind + same title, ignoring case, numbers and punctuation, is the same
-  open issue; repeats increase its count. A report after an issue was resolved opens a new one.
+- **Dedupe.** Same kind and normalized title is the same open issue. A conservative word-overlap
+  match also groups uniquely matching reworded titles; ambiguous matches remain separate. A report after an issue was resolved opens a new one.
 - **Context added automatically:** short hostname, agent (`AI_AGENT`, Claude Code, Codex),
   thread (`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`), cwd and git origin.
   Override with `SNAG_HOST`, `SNAG_AGENT`, `SNAG_THREAD`.
@@ -48,9 +48,13 @@ or `%APPDATA%\snag`.
 Install the agent skill from [`skill/SKILL.md`](skill/SKILL.md) into `~/.agents/skills/snag/`
 and `~/.claude/skills/snag/`.
 
+Open the server address in a browser to view issues, recent reports and analysis, filter by
+host or kind, and resolve issues with a note. Enter the server token to connect; it is kept
+in the browser tab session. The page shows the latest 200 open issues and 1,000 reports.
+
 ## API
 
-Bearer token on everything except `GET /health`. `POST /report`, `GET /issues?status=open|resolved|all&host=`,
+Bearer token on the API except `GET /health`; the viewer HTML at `GET /` is public. `POST /report`, `GET /issues?status=open|resolved|all&host=`,
 `GET /log?host=&limit=`, `GET /issues/<id>`, `POST /issues/<id>/resolve {"note"}`. SQLite storage.
 
 ## License

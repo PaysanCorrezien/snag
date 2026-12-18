@@ -1,4 +1,4 @@
-use crate::util::{fingerprint, now, Res};
+use crate::util::{fingerprint, now, similar_title, Res};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -29,6 +29,15 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
     eprintln!("snag: listening on http://{listen}, db {db}");
     let auth = format!("Bearer {token}");
     for mut req in server.incoming_requests() {
+        if req.method() == &Method::Get && req.url() == "/" {
+            let response = Response::from_string(include_str!("viewer.html"))
+                .with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap())
+                .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'").unwrap())
+                .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
+                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+            let _ = req.respond(response);
+            continue;
+        }
         let (status, body) = if req.url() == "/health" {
             (200, json!({"ok": true}))
         } else if !req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth) {
@@ -67,6 +76,7 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
             let limit = q("limit").and_then(|l| l.parse().ok()).unwrap_or(30);
             log(c, q("host").as_deref(), limit).map_err(bad)
         }
+        (Method::Get, ["analysis"]) => analysis(c).map_err(bad),
         (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref()).map_err(bad),
         (Method::Get, ["issues", id]) => show(c, id.parse().map_err(bad)?),
         (Method::Post, ["issues", id, "resolve"]) => {
@@ -111,9 +121,16 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     let kind = s("kind").unwrap_or_else(|| "other".into());
     let at = r["at"].as_i64().unwrap_or_else(now);
     let fp = fingerprint(&kind, &title);
-    let existing: Option<i64> = c
+    let mut existing: Option<i64> = c
         .query_row("SELECT id FROM issues WHERE fingerprint=?1 AND status='open'", [&fp], |r| r.get(0))
         .optional()?;
+    if existing.is_none() {
+        let mut st = c.prepare("SELECT id, title FROM issues WHERE status='open' AND lower(kind)=lower(?1) ORDER BY id")?;
+        let candidates = st.query_map([&kind], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let matches: Vec<_> = candidates.iter().filter(|(_, other)| similar_title(&title, other)).collect();
+        if matches.len() == 1 { existing = Some(matches[0].0); }
+    }
     let (id, new) = match existing {
         Some(id) => {
             c.execute("UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2) WHERE id=?1", params![id, at])?;
@@ -134,6 +151,16 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     )?;
     let count: i64 = c.query_row("SELECT count FROM issues WHERE id=?1", [id], |r| r.get(0))?;
     Ok(json!({"id": id, "new": new, "count": count}))
+}
+
+pub fn analysis(c: &Connection) -> rusqlite::Result<Value> {
+    let (open, recurring, new_week): (i64, i64, i64) = c.query_row(
+        "SELECT count(*), coalesce(sum(count > 1),0), coalesce(sum(first_seen >= ?1),0) FROM issues WHERE status='open'",
+        [now() - 7 * 86400], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let mut st = c.prepare("SELECT host, count(*) FROM occurrences WHERE host IS NOT NULL AND host != '' GROUP BY host ORDER BY count(*) DESC")?;
+    let hosts = st.query_map([], |r| Ok(json!({"host":r.get::<_, String>(0)?, "count":r.get::<_, i64>(1)?})))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({"open":open,"recurring":recurring,"new_week":new_week,"hosts":hosts}))
 }
 
 pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>) -> rusqlite::Result<Value> {
@@ -222,6 +249,18 @@ mod tests {
         let feed = log(&c, None, 10).unwrap();
         assert_eq!(feed.as_array().unwrap().len(), 3);
         assert_eq!(log(&c, Some("gpu"), 10).unwrap()[0]["host"], "gpu");
+    }
+
+    #[test]
+    fn similar_reports_match_only_a_unique_open_issue() {
+        let c = open(":memory:").unwrap();
+        let first = report(&c, &json!({"kind":"network", "title":"cargo registry download timeout"})).unwrap();
+        let second = report(&c, &json!({"kind":"network", "title":"cargo registry download timed out"})).unwrap();
+        assert_eq!(first["id"], second["id"]);
+        let other = report(&c, &json!({"kind":"network", "title":"cargo registry authentication denied"})).unwrap();
+        assert_ne!(first["id"], other["id"]);
+        let different_kind = report(&c, &json!({"kind":"tool", "title":"cargo registry download timed out"})).unwrap();
+        assert_ne!(first["id"], different_kind["id"]);
     }
 
     #[test]
