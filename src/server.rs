@@ -12,14 +12,34 @@ CREATE TABLE IF NOT EXISTS issues(
 CREATE INDEX IF NOT EXISTS issues_fp ON issues(fingerprint, status);
 CREATE TABLE IF NOT EXISTS occurrences(
   id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id), at INTEGER NOT NULL,
-  host TEXT, agent TEXT, thread TEXT, cwd TEXT, repo TEXT, detail TEXT, workaround TEXT);
+  host TEXT, agent TEXT, thread TEXT, cwd TEXT, repo TEXT, detail TEXT, workaround TEXT,
+  model TEXT, effort TEXT, branch TEXT, worktree TEXT, pr TEXT);
 CREATE INDEX IF NOT EXISTS occ_issue ON occurrences(issue_id);
 ";
 
 pub fn open(db: &str) -> Res<Connection> {
-    let c = Connection::open(db).map_err(|e| e.to_string())?;
-    c.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-    c.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
+    let mut c = Connection::open(db).map_err(|e| e.to_string())?;
+    let migration = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    migration.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    let columns = migration
+        .prepare("PRAGMA table_info(occurrences)")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for column in ["model", "effort", "branch", "worktree", "pr"] {
+        if !columns.iter().any(|name| name == column) {
+            migration
+                .execute_batch(&format!("ALTER TABLE occurrences ADD COLUMN {column} TEXT"))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    migration.commit().map_err(|e| e.to_string())?;
+    c.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| e.to_string())?;
     Ok(c)
 }
 
@@ -45,7 +65,12 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
         }
         let (status, body) = if req.url() == "/health" {
             (200, json!({"ok": true}))
-        } else if !viewer_request(&req) && !req.headers().iter().any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth) {
+        } else if !viewer_request(&req)
+            && !req
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth)
+        {
             (401, json!({"error": "unauthorized"}))
         } else {
             match route(&conn, &mut req) {
@@ -63,7 +88,10 @@ pub fn serve(listen: &str, db: &str, token: &str) -> Res {
 
 fn viewer_request(req: &Request) -> bool {
     let path = req.url().split('?').next().unwrap_or("");
-    let header = req.headers().iter().any(|h| h.field.equiv("X-Snag-Viewer") && h.value.as_str() == "1");
+    let header = req
+        .headers()
+        .iter()
+        .any(|h| h.field.equiv("X-Snag-Viewer") && h.value.as_str() == "1");
     viewer_allowed(req.method(), path, header)
 }
 
@@ -85,12 +113,21 @@ fn bad<E: ToString>(e: E) -> (u16, String) {
 fn route(c: &Connection, req: &mut Request) -> RouteRes {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(decode);
+    let q = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(decode)
+    };
     let path = path.strip_prefix("/ui/").unwrap_or(path);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let mut body = String::new();
-    req.as_reader().take(1 << 20).read_to_string(&mut body).map_err(bad)?;
-    let json_body = || serde_json::from_str::<Value>(if body.is_empty() { "{}" } else { &body }).map_err(bad);
+    req.as_reader()
+        .take(1 << 20)
+        .read_to_string(&mut body)
+        .map_err(bad)?;
+    let json_body =
+        || serde_json::from_str::<Value>(if body.is_empty() { "{}" } else { &body }).map_err(bad);
     match (req.method(), parts.as_slice()) {
         (Method::Post, ["report"]) => report(c, &json_body()?).map_err(bad),
         (Method::Get, ["log"]) => {
@@ -107,7 +144,11 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
                     params![id.parse::<i64>().map_err(bad)?, now(), note],
                 )
                 .map_err(bad)?;
-            if n == 0 { Err((404, "no such issue".into())) } else { Ok(json!({"ok": true})) }
+            if n == 0 {
+                Err((404, "no such issue".into()))
+            } else {
+                Ok(json!({"ok": true}))
+            }
         }
         _ => Err((404, "not found".into())),
     }
@@ -121,7 +162,10 @@ fn decode(s: &str) -> String {
         match b[i] {
             b'+' => out.push(b' '),
             b'%' if i + 2 < b.len() => {
-                if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                if let Some(v) = s
+                    .get(i + 1..i + 3)
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                {
                     out.push(v);
                     i += 2;
                 } else {
@@ -142,18 +186,33 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     let at = r["at"].as_i64().unwrap_or_else(now);
     let fp = fingerprint(&kind, &title);
     let mut existing: Option<i64> = c
-        .query_row("SELECT id FROM issues WHERE fingerprint=?1 AND status='open'", [&fp], |r| r.get(0))
+        .query_row(
+            "SELECT id FROM issues WHERE fingerprint=?1 AND status='open'",
+            [&fp],
+            |r| r.get(0),
+        )
         .optional()?;
     if existing.is_none() {
         let mut st = c.prepare("SELECT id, title FROM issues WHERE status='open' AND lower(kind)=lower(?1) ORDER BY id")?;
-        let candidates = st.query_map([&kind], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+        let candidates = st
+            .query_map([&kind], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
-        let matches: Vec<_> = candidates.iter().filter(|(_, other)| similar_title(&title, other)).collect();
-        if matches.len() == 1 { existing = Some(matches[0].0); }
+        let matches: Vec<_> = candidates
+            .iter()
+            .filter(|(_, other)| similar_title(&title, other))
+            .collect();
+        if matches.len() == 1 {
+            existing = Some(matches[0].0);
+        }
     }
     let (id, new) = match existing {
         Some(id) => {
-            c.execute("UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2) WHERE id=?1", params![id, at])?;
+            c.execute(
+                "UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2) WHERE id=?1",
+                params![id, at],
+            )?;
             (id, false)
         }
         None => {
@@ -165,9 +224,9 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
         }
     };
     c.execute(
-        "INSERT INTO occurrences(issue_id, at, host, agent, thread, cwd, repo, detail, workaround)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![id, at, s("host"), s("agent"), s("thread"), s("cwd"), s("repo"), s("detail"), s("workaround")],
+        "INSERT INTO occurrences(issue_id, at, host, agent, thread, cwd, repo, detail, workaround, model, effort, branch, worktree, pr)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![id, at, s("host"), s("agent"), s("thread"), s("cwd"), s("repo"), s("detail"), s("workaround"), s("model"), s("effort"), s("branch"), s("worktree"), s("pr")],
     )?;
     let count: i64 = c.query_row("SELECT count FROM issues WHERE id=?1", [id], |r| r.get(0))?;
     Ok(json!({"id": id, "new": new, "count": count}))
@@ -195,7 +254,7 @@ pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>, search: Op
 /// Every report, newest first, with the device it came from.
 pub fn log(c: &Connection, host: Option<&str>, limit: i64) -> rusqlite::Result<Value> {
     let mut st = c.prepare(
-        "SELECT o.issue_id, o.at, o.host, o.agent, o.thread, o.repo, o.detail, o.workaround, i.kind, i.title, i.status
+        "SELECT o.issue_id, o.at, o.host, o.agent, o.thread, o.repo, o.detail, o.workaround, i.kind, i.title, i.status, o.model, o.effort, o.branch, o.worktree, o.pr
          FROM occurrences o JOIN issues i ON i.id = o.issue_id
          WHERE (?1 IS NULL OR o.host = ?1) ORDER BY o.at DESC, o.id DESC LIMIT ?2",
     )?;
@@ -203,7 +262,8 @@ pub fn log(c: &Connection, host: Option<&str>, limit: i64) -> rusqlite::Result<V
         let o = |i| r.get::<_, Option<String>>(i);
         Ok(json!({"id": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)?, "host": o(2)?, "agent": o(3)?,
             "thread": o(4)?, "repo": o(5)?, "detail": o(6)?, "workaround": o(7)?,
-            "kind": r.get::<_, String>(8)?, "title": r.get::<_, String>(9)?, "status": r.get::<_, String>(10)?}))
+            "kind": r.get::<_, String>(8)?, "title": r.get::<_, String>(9)?, "status": r.get::<_, String>(10)?,
+            "model": o(11)?, "effort": o(12)?, "branch": o(13)?, "worktree": o(14)?, "pr": o(15)?}))
     })?;
     Ok(Value::Array(rows.collect::<Result<_, _>>()?))
 }
@@ -223,13 +283,15 @@ pub fn show(c: &Connection, id: i64) -> RouteRes {
         .map_err(bad)?
         .ok_or((404, "no such issue".to_string()))?;
     let mut st = c
-        .prepare("SELECT at, host, agent, thread, cwd, repo, detail, workaround FROM occurrences WHERE issue_id=?1 ORDER BY at DESC LIMIT 50")
+        .prepare("SELECT at, host, agent, thread, cwd, repo, detail, workaround, model, effort, branch, worktree, pr FROM occurrences WHERE issue_id=?1 ORDER BY at DESC LIMIT 50")
         .map_err(bad)?;
     let occ = st
         .query_map([id], |r| {
             Ok(json!({"at": r.get::<_, i64>(0)?, "host": r.get::<_, Option<String>>(1)?, "agent": r.get::<_, Option<String>>(2)?,
                 "thread": r.get::<_, Option<String>>(3)?, "cwd": r.get::<_, Option<String>>(4)?, "repo": r.get::<_, Option<String>>(5)?,
-                "detail": r.get::<_, Option<String>>(6)?, "workaround": r.get::<_, Option<String>>(7)?}))
+                "detail": r.get::<_, Option<String>>(6)?, "workaround": r.get::<_, Option<String>>(7)?,
+                "model": r.get::<_, Option<String>>(8)?, "effort": r.get::<_, Option<String>>(9)?, "branch": r.get::<_, Option<String>>(10)?,
+                "worktree": r.get::<_, Option<String>>(11)?, "pr": r.get::<_, Option<String>>(12)?}))
         })
         .map_err(bad)?
         .collect::<Result<Vec<_>, _>>()
@@ -246,18 +308,33 @@ mod tests {
     #[test]
     fn same_problem_dedupes_and_resolved_reopens_fresh() {
         let c = open(":memory:").unwrap();
-        let a = report(&c, &json!({"title": "disk full 97% on /", "kind": "disk", "host": "gpu"})).unwrap();
-        let b = report(&c, &json!({"title": "Disk full 99% on /", "kind": "disk", "host": "homebot"})).unwrap();
+        let a = report(
+            &c,
+            &json!({"title": "disk full 97% on /", "kind": "disk", "host": "gpu"}),
+        )
+        .unwrap();
+        let b = report(
+            &c,
+            &json!({"title": "Disk full 99% on /", "kind": "disk", "host": "homebot"}),
+        )
+        .unwrap();
         assert_eq!(a["id"], b["id"]);
         assert_eq!(b["count"], 2);
         assert_eq!(b["new"], false);
         let l = list(&c, None, Some("homebot"), None).unwrap();
         assert_eq!(l.as_array().unwrap().len(), 1);
         assert_eq!(l[0]["hosts"], "gpu,homebot");
-        c.execute("UPDATE issues SET status='resolved'", []).unwrap();
+        c.execute("UPDATE issues SET status='resolved'", [])
+            .unwrap();
         let d = report(&c, &json!({"title": "disk full 90% on /", "kind": "disk"})).unwrap();
         assert_ne!(d["id"], a["id"]);
-        assert_eq!(show(&c, a["id"].as_i64().unwrap()).unwrap()["occurrences"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            show(&c, a["id"].as_i64().unwrap()).unwrap()["occurrences"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         let feed = log(&c, None, 10).unwrap();
         assert_eq!(feed.as_array().unwrap().len(), 3);
         assert_eq!(log(&c, Some("gpu"), 10).unwrap()[0]["host"], "gpu");
@@ -266,12 +343,28 @@ mod tests {
     #[test]
     fn similar_reports_match_only_a_unique_open_issue() {
         let c = open(":memory:").unwrap();
-        let first = report(&c, &json!({"kind":"network", "title":"cargo registry download timeout"})).unwrap();
-        let second = report(&c, &json!({"kind":"network", "title":"cargo registry download timed out"})).unwrap();
+        let first = report(
+            &c,
+            &json!({"kind":"network", "title":"cargo registry download timeout"}),
+        )
+        .unwrap();
+        let second = report(
+            &c,
+            &json!({"kind":"network", "title":"cargo registry download timed out"}),
+        )
+        .unwrap();
         assert_eq!(first["id"], second["id"]);
-        let other = report(&c, &json!({"kind":"network", "title":"cargo registry authentication denied"})).unwrap();
+        let other = report(
+            &c,
+            &json!({"kind":"network", "title":"cargo registry authentication denied"}),
+        )
+        .unwrap();
         assert_ne!(first["id"], other["id"]);
-        let different_kind = report(&c, &json!({"kind":"tool", "title":"cargo registry download timed out"})).unwrap();
+        let different_kind = report(
+            &c,
+            &json!({"kind":"tool", "title":"cargo registry download timed out"}),
+        )
+        .unwrap();
         assert_ne!(first["id"], different_kind["id"]);
     }
 
@@ -288,5 +381,35 @@ mod tests {
     fn decode_query() {
         assert_eq!(decode("a%20b+c%2F"), "a b c/");
         assert_eq!(decode("100%"), "100%");
+    }
+
+    #[test]
+    fn optional_runtime_and_checkout_attribution_is_returned() {
+        let c = open(":memory:").unwrap();
+        let report = report(&c, &json!({"title":"missing compiler", "kind":"tool", "model":"gpt-6-luna", "effort":"low",
+            "branch":"feat/fix", "worktree":"/work/fix", "pr":"https://github.com/acme/repo/pull/42"})).unwrap();
+        let log = log(&c, None, 10).unwrap();
+        assert_eq!(log[0]["model"], "gpt-6-luna");
+        assert_eq!(log[0]["effort"], "low");
+        assert_eq!(log[0]["branch"], "feat/fix");
+        assert_eq!(log[0]["worktree"], "/work/fix");
+        assert_eq!(log[0]["pr"], "https://github.com/acme/repo/pull/42");
+        assert_eq!(
+            show(&c, report["id"].as_i64().unwrap()).unwrap()["occurrences"][0]["model"],
+            "gpt-6-luna"
+        );
+    }
+
+    #[test]
+    fn opening_legacy_database_adds_optional_columns() {
+        let db = std::env::temp_dir().join(format!("snag-legacy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE issues(id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', count INTEGER NOT NULL DEFAULT 1, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, resolved_at INTEGER, resolution TEXT); CREATE TABLE occurrences(id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id), at INTEGER NOT NULL, host TEXT, agent TEXT, thread TEXT, cwd TEXT, repo TEXT, detail TEXT, workaround TEXT);").unwrap();
+        drop(c);
+        let c = open(db.to_str().unwrap()).unwrap();
+        assert!(report(&c, &json!({"title":"old row client", "kind":"other"})).is_ok());
+        drop(c);
+        let _ = std::fs::remove_file(db);
     }
 }
