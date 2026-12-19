@@ -54,6 +54,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Acknowledge an issue and keep it searchable
+    Ack {
+        id: i64,
+        #[arg(short, long)]
+        message: String,
+    },
     /// Mark an issue fixed
     Resolve {
         id: i64,
@@ -86,6 +92,7 @@ fn main() {
         Cmd::Ls { query, all, host, json } => client::ls(cli.url, cli.token, query, all, host, json),
         Cmd::Log { host, limit, json } => client::log(cli.url, cli.token, host, limit, json),
         Cmd::Show { id, json } => client::show(cli.url, cli.token, id, json),
+        Cmd::Ack { id, message } => client::acknowledge(cli.url, cli.token, id, message),
         Cmd::Resolve { id, message } => client::resolve(cli.url, cli.token, id, message),
     };
     if let Err(e) = res {

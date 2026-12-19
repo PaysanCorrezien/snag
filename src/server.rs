@@ -37,6 +37,14 @@ pub fn open(db: &str) -> Res<Connection> {
                 .map_err(|e| e.to_string())?;
         }
     }
+    let has_acknowledgement: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('issues') WHERE name='acknowledgement')",
+        [], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_acknowledgement {
+        migration.execute_batch("ALTER TABLE issues ADD COLUMN acknowledgement TEXT")
+            .map_err(|e| e.to_string())?;
+    }
     migration.commit().map_err(|e| e.to_string())?;
     c.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| e.to_string())?;
@@ -136,6 +144,13 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
         }
         (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref(), q("q").as_deref()).map_err(bad),
         (Method::Get, ["issues", id]) => show(c, id.parse().map_err(bad)?),
+        (Method::Post, ["issues", id, "ack"]) => {
+            let body = json_body()?;
+            let note = body["note"].as_str().map(str::trim).filter(|note| !note.is_empty())
+                .ok_or((400, "acknowledgement requires a note".into()))?;
+            acknowledge(c, id.parse().map_err(bad)?, note)?;
+            Ok(json!({"ok": true}))
+        }
         (Method::Post, ["issues", id, "resolve"]) => {
             let note = json_body()?["note"].as_str().map(String::from);
             let n = c
@@ -152,6 +167,18 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
         }
         _ => Err((404, "not found".into())),
     }
+}
+
+fn acknowledge(c: &Connection, id: i64, note: &str) -> Result<(), (u16, String)> {
+    let count = c.execute(
+        "UPDATE issues SET status='acknowledged', acknowledgement=?2
+         WHERE id=?1 AND status IN ('open','acknowledged')",
+        params![id, note],
+    ).map_err(bad)?;
+    if count == 0 {
+        return Err((404, "no active issue with that ID".into()));
+    }
+    Ok(())
 }
 
 fn decode(s: &str) -> String {
@@ -187,13 +214,13 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     let fp = fingerprint(&kind, &title);
     let mut existing: Option<i64> = c
         .query_row(
-            "SELECT id FROM issues WHERE fingerprint=?1 AND status='open'",
+            "SELECT id FROM issues WHERE fingerprint=?1 AND status IN ('open','acknowledged') ORDER BY id DESC LIMIT 1",
             [&fp],
             |r| r.get(0),
         )
         .optional()?;
     if existing.is_none() {
-        let mut st = c.prepare("SELECT id, title FROM issues WHERE status='open' AND lower(kind)=lower(?1) ORDER BY id")?;
+        let mut st = c.prepare("SELECT id, title FROM issues WHERE status IN ('open','acknowledged') AND lower(kind)=lower(?1) ORDER BY id")?;
         let candidates = st
             .query_map([&kind], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -210,7 +237,7 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     let (id, new) = match existing {
         Some(id) => {
             c.execute(
-                "UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2) WHERE id=?1",
+                "UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2), status='open' WHERE id=?1",
                 params![id, at],
             )?;
             (id, false)
@@ -239,7 +266,7 @@ pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>, search: Op
          FROM issues i
          WHERE (?1 = 'all' OR i.status = ?1)
            AND (?2 IS NULL OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id AND o.host=?2))
-           AND (?3 IS NULL OR i.title LIKE ?3 OR i.kind LIKE ?3 OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id
+           AND (?3 IS NULL OR i.title LIKE ?3 OR i.kind LIKE ?3 OR i.acknowledgement LIKE ?3 OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id
                 AND (o.detail LIKE ?3 OR o.workaround LIKE ?3 OR o.repo LIKE ?3 OR o.host LIKE ?3)))
          ORDER BY i.last_seen DESC LIMIT 200",
     )?;
@@ -271,12 +298,12 @@ pub fn log(c: &Connection, host: Option<&str>, limit: i64) -> rusqlite::Result<V
 pub fn show(c: &Connection, id: i64) -> RouteRes {
     let issue = c
         .query_row(
-            "SELECT kind, title, status, count, first_seen, last_seen, resolution FROM issues WHERE id=?1",
+            "SELECT kind, title, status, count, first_seen, last_seen, resolution, acknowledgement FROM issues WHERE id=?1",
             [id],
             |r| {
                 Ok(json!({"id": id, "kind": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?,
                     "status": r.get::<_, String>(2)?, "count": r.get::<_, i64>(3)?, "first_seen": r.get::<_, i64>(4)?,
-                    "last_seen": r.get::<_, i64>(5)?, "resolution": r.get::<_, Option<String>>(6)?}))
+                    "last_seen": r.get::<_, i64>(5)?, "resolution": r.get::<_, Option<String>>(6)?, "acknowledgement": r.get::<_, Option<String>>(7)?}))
             },
         )
         .optional()
@@ -304,6 +331,22 @@ pub fn show(c: &Connection, id: i64) -> RouteRes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acknowledged_issue_is_searchable_and_reopens_on_recurrence() {
+        let c = open(":memory:").unwrap();
+        let occurrence = json!({"title":"Android launcher stalled","kind":"setup"});
+        let id = report(&c, &occurrence).unwrap()["id"].as_i64().unwrap();
+        acknowledge(&c, id, "Checking launcher ownership").unwrap();
+        assert_eq!(list(&c, None, None, None).unwrap(), json!([]));
+        assert_eq!(list(&c, Some("all"), None, Some("ownership")).unwrap()[0]["id"], id);
+        assert_eq!(show(&c, id).unwrap()["status"], "acknowledged");
+        assert_eq!(report(&c, &occurrence).unwrap()["id"], id);
+        let reopened = show(&c, id).unwrap();
+        assert_eq!(reopened["status"], "open");
+        assert_eq!(reopened["count"], 2);
+        assert_eq!(reopened["acknowledgement"], "Checking launcher ownership");
+    }
 
     #[test]
     fn same_problem_dedupes_and_resolved_reopens_fresh() {

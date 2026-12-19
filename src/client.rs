@@ -173,7 +173,7 @@ pub fn report(
 pub fn ls(url: Option<String>, token: Option<String>, query: Option<String>, all: bool, host: Option<String>, as_json: bool) -> Res {
     let api = Api::new(url, token)?;
     flush(&api);
-    let mut path = format!("/issues?status={}", if all { "all" } else { "open" });
+    let mut path = format!("/issues?status={}", if all || query.as_ref().is_some_and(|q| !q.trim().is_empty()) { "all" } else { "open" });
     if let Some(h) = host {
         path.push_str(&format!("&host={h}"));
     }
@@ -295,6 +295,12 @@ pub fn show(url: Option<String>, token: Option<String>, id: i64, as_json: bool) 
             }
         }
     }
+    Ok(())
+}
+
+pub fn acknowledge(url: Option<String>, token: Option<String>, id: i64, message: String) -> Res {
+    Api::new(url, token)?.call("POST", &format!("/issues/{id}/ack"), Some(&json!({"note": message})))?;
+    println!("snag #{id}: acknowledged");
     Ok(())
 }
 
