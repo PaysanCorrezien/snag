@@ -6,7 +6,7 @@ mod util;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "snag", version, about = "Record environment issues agents hit, in one central fleet log")]
+#[command(name = "snag", version, about = "Record environment issues agents hit and improvements they suggest, in one central fleet log")]
 struct Cli {
     #[arg(long, global = true, help = "Server URL (or SNAG_URL)")]
     url: Option<String>,
@@ -28,17 +28,14 @@ enum Cmd {
         #[arg(short, long, help = "How you worked around it")]
         workaround: Option<String>,
     },
-    /// List issues (open by default), most recent first
-    Ls {
-        #[arg(help = "Search title, kind, detail, workaround, repo, host")]
-        query: Option<String>,
-        #[arg(short, long)]
-        all: bool,
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        json: bool,
+    /// Suggest a project improvement you came across. Never fails: queues locally if the server is down.
+    Suggest {
+        title: String,
+        #[arg(short, long, help = "Why it helps, and where in the code")]
+        detail: Option<String>,
     },
+    /// List open problems, or suggestions waiting for a decision, most recent first
+    Ls(client::LsArgs),
     /// Feed of recent reports with the device, agent and thread each came from
     Log {
         #[arg(long)]
@@ -60,7 +57,19 @@ enum Cmd {
         #[arg(short, long)]
         message: String,
     },
-    /// Mark an issue fixed
+    /// Accept a suggestion as worth doing
+    Accept {
+        id: i64,
+        #[arg(short, long, help = "Why")]
+        message: Option<String>,
+    },
+    /// Decline a suggestion; repeats are counted on it without reopening it
+    Decline {
+        id: i64,
+        #[arg(short, long, help = "Why")]
+        message: Option<String>,
+    },
+    /// Mark an issue fixed, or a suggestion done
     Resolve {
         id: i64,
         #[arg(short, long)]
@@ -89,10 +98,16 @@ fn main() {
             client::report(cli.url, cli.token, title, kind, detail, workaround);
             Ok(())
         }
-        Cmd::Ls { query, all, host, json } => client::ls(cli.url, cli.token, query, all, host, json),
+        Cmd::Suggest { title, detail } => {
+            client::report(cli.url, cli.token, title, util::SUGGESTION.into(), detail, None);
+            Ok(())
+        }
+        Cmd::Ls(args) => client::ls(cli.url, cli.token, args),
         Cmd::Log { host, limit, json } => client::log(cli.url, cli.token, host, limit, json),
         Cmd::Show { id, json } => client::show(cli.url, cli.token, id, json),
         Cmd::Ack { id, message } => client::acknowledge(cli.url, cli.token, id, message),
+        Cmd::Accept { id, message } => client::judge(cli.url, cli.token, id, "accept", message),
+        Cmd::Decline { id, message } => client::judge(cli.url, cli.token, id, "decline", message),
         Cmd::Resolve { id, message } => client::resolve(cli.url, cli.token, id, message),
     };
     if let Err(e) = res {

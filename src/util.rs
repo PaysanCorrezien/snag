@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 pub type Res<T = ()> = Result<T, String>;
 
+/// Entries of this kind are ideas to judge; every other kind is a problem.
+pub const SUGGESTION: &str = "suggestion";
+
 pub fn config_dir() -> PathBuf {
     let home = || std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
     if cfg!(windows) {

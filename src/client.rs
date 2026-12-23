@@ -1,5 +1,5 @@
 use crate::attribution::env_first;
-use crate::util::{ago, config_dir, now, redact, resolve_token, resolve_url, Res};
+use crate::util::{ago, config_dir, now, redact, resolve_token, resolve_url, Res, SUGGESTION};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::time::Duration;
@@ -161,6 +161,15 @@ pub fn report(
     };
     flush(&api);
     match api.call("POST", "/report", Some(&r)) {
+        Ok(v) if r["kind"] == SUGGESTION && v["new"] == true => {
+            println!("snag #{}: suggestion recorded", v["id"])
+        }
+        Ok(v) if r["kind"] == SUGGESTION => println!(
+            "snag #{}: already suggested ({}), counted {} times",
+            v["id"],
+            v["status"].as_str().unwrap_or("open"),
+            v["count"]
+        ),
         Ok(v) if v["new"] == true => println!("snag #{}: new issue recorded", v["id"]),
         Ok(v) => println!("snag #{}: known issue, seen {} times", v["id"], v["count"]),
         Err(e) => {
@@ -170,38 +179,58 @@ pub fn report(
     }
 }
 
-pub fn ls(url: Option<String>, token: Option<String>, query: Option<String>, all: bool, host: Option<String>, as_json: bool) -> Res {
+#[derive(clap::Args)]
+pub struct LsArgs {
+    #[arg(help = "Search title, kind, detail, workaround, repo, host")]
+    query: Option<String>,
+    #[arg(short, long, help = "Include entries that are no longer open")]
+    all: bool,
+    #[arg(short, long, help = "List suggested improvements instead of problems")]
+    suggestions: bool,
+    #[arg(long, help = "Only this repository: owner/name or name")]
+    repo: Option<String>,
+    #[arg(long)]
+    host: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+pub fn ls(url: Option<String>, token: Option<String>, args: LsArgs) -> Res {
     let api = Api::new(url, token)?;
     flush(&api);
-    let mut path = format!("/issues?status={}", if all || query.as_ref().is_some_and(|q| !q.trim().is_empty()) { "all" } else { "open" });
-    if let Some(h) = host {
-        path.push_str(&format!("&host={h}"));
+    let query = args.query.filter(|q| !q.trim().is_empty());
+    let status = if args.all || query.is_some() { "all" } else { "open" };
+    let mut path = format!("/issues?status={status}");
+    if args.suggestions {
+        path.push_str("&suggestions=1");
     }
-    if let Some(q) = query {
-        path.push_str(&format!("&q={}", enc(&q)));
+    for (name, value) in [("host", args.host), ("repo", args.repo), ("q", query)] {
+        if let Some(value) = value {
+            path.push_str(&format!("&{name}={}", enc(&value)));
+        }
     }
     let v = api.call("GET", &path, None)?;
-    if as_json {
+    if args.json {
         println!("{v}");
         return Ok(());
     }
     let rows = v.as_array().cloned().unwrap_or_default();
     if rows.is_empty() {
-        println!("no issues");
+        println!("no {}", if args.suggestions { "suggestions" } else { "issues" });
     }
     for i in rows {
-        let resolved = if i["status"] == "resolved" {
-            " [resolved]"
-        } else {
-            ""
+        let status = match i["status"].as_str() {
+            Some("open") | None => String::new(),
+            Some(status) => format!(" [{status}]"),
         };
+        let label = if args.suggestions { "repos" } else { "kind" };
         println!(
             "#{:<4} {:>3}x  {:<8} {}{}  ({}; last {} ago)",
             i["id"],
             i["count"],
-            i["kind"].as_str().unwrap_or(""),
+            i[label].as_str().unwrap_or("-"),
             i["title"].as_str().unwrap_or(""),
-            resolved,
+            status,
             i["hosts"].as_str().unwrap_or("-"),
             ago(i["last_seen"].as_i64().unwrap_or(0))
         );
@@ -269,6 +298,9 @@ pub fn show(url: Option<String>, token: Option<String>, id: i64, as_json: bool) 
         s(&v, "status"),
         v["count"]
     );
+    if let Some(note) = v["acknowledgement"].as_str() {
+        println!("note: {note}");
+    }
     if let Some(r) = v["resolution"].as_str() {
         println!("resolution: {r}");
     }
@@ -301,6 +333,16 @@ pub fn show(url: Option<String>, token: Option<String>, id: i64, as_json: bool) 
 pub fn acknowledge(url: Option<String>, token: Option<String>, id: i64, message: String) -> Res {
     Api::new(url, token)?.call("POST", &format!("/issues/{id}/ack"), Some(&json!({"note": message})))?;
     println!("snag #{id}: acknowledged");
+    Ok(())
+}
+
+pub fn judge(url: Option<String>, token: Option<String>, id: i64, verdict: &str, message: Option<String>) -> Res {
+    let v = Api::new(url, token)?.call(
+        "POST",
+        &format!("/issues/{id}/{verdict}"),
+        Some(&json!({"note": message})),
+    )?;
+    println!("snag #{id}: {}", v["status"].as_str().unwrap_or(verdict));
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use crate::util::{fingerprint, now, similar_title, Res};
+use crate::util::{fingerprint, now, similar_title, Res, SUGGESTION};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -142,7 +142,13 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
             let limit = q("limit").and_then(|l| l.parse().ok()).unwrap_or(30);
             log(c, q("host").as_deref(), limit).map_err(bad)
         }
-        (Method::Get, ["issues"]) => list(c, q("status").as_deref(), q("host").as_deref(), q("q").as_deref()).map_err(bad),
+        (Method::Get, ["issues"]) => list(c, &Filter {
+            suggestions: q("suggestions").as_deref() == Some("1"),
+            status: q("status"),
+            host: q("host"),
+            repo: q("repo"),
+            search: q("q"),
+        }).map_err(bad),
         (Method::Get, ["issues", id]) => show(c, id.parse().map_err(bad)?),
         (Method::Post, ["issues", id, "ack"]) => {
             let body = json_body()?;
@@ -150,6 +156,12 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
                 .ok_or((400, "acknowledgement requires a note".into()))?;
             acknowledge(c, id.parse().map_err(bad)?, note)?;
             Ok(json!({"ok": true}))
+        }
+        (Method::Post, ["issues", id, verdict @ ("accept" | "decline")]) => {
+            let status = if *verdict == "accept" { "accepted" } else { "declined" };
+            let note = json_body()?["note"].as_str().map(String::from);
+            judge(c, id.parse().map_err(bad)?, status, note.as_deref())?;
+            Ok(json!({"ok": true, "status": status}))
         }
         (Method::Post, ["issues", id, "resolve"]) => {
             let note = json_body()?["note"].as_str().map(String::from);
@@ -172,11 +184,22 @@ fn route(c: &Connection, req: &mut Request) -> RouteRes {
 fn acknowledge(c: &Connection, id: i64, note: &str) -> Result<(), (u16, String)> {
     let count = c.execute(
         "UPDATE issues SET status='acknowledged', acknowledgement=?2
-         WHERE id=?1 AND status IN ('open','acknowledged')",
-        params![id, note],
+         WHERE id=?1 AND status IN ('open','acknowledged') AND kind<>?3",
+        params![id, note, SUGGESTION],
     ).map_err(bad)?;
     if count == 0 {
         return Err((404, "no active issue with that ID".into()));
+    }
+    Ok(())
+}
+
+fn judge(c: &Connection, id: i64, status: &str, note: Option<&str>) -> Result<(), (u16, String)> {
+    let count = c.execute(
+        "UPDATE issues SET status=?2, acknowledgement=?3 WHERE id=?1 AND kind=?4 AND status<>'resolved'",
+        params![id, status, note, SUGGESTION],
+    ).map_err(bad)?;
+    if count == 0 {
+        return Err((404, "no active suggestion with that ID".into()));
     }
     Ok(())
 }
@@ -210,19 +233,24 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     let s = |k: &str| r[k].as_str().map(String::from);
     let title = s("title").unwrap_or_default();
     let kind = s("kind").unwrap_or_else(|| "other".into());
+    let suggestion = kind == SUGGESTION;
+    let repo = s("repo");
+    // A judged suggestion stays judged when it is repeated; a problem that recurs is open again.
+    let candidate = "status<>'resolved' AND (kind<>'suggestion'
+        OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=issues.id AND o.repo IS ?2))";
     let at = r["at"].as_i64().unwrap_or_else(now);
     let fp = fingerprint(&kind, &title);
     let mut existing: Option<i64> = c
         .query_row(
-            "SELECT id FROM issues WHERE fingerprint=?1 AND status IN ('open','acknowledged') ORDER BY id DESC LIMIT 1",
-            [&fp],
+            &format!("SELECT id FROM issues WHERE fingerprint=?1 AND {candidate} ORDER BY id DESC LIMIT 1"),
+            params![fp, repo],
             |r| r.get(0),
         )
         .optional()?;
     if existing.is_none() {
-        let mut st = c.prepare("SELECT id, title FROM issues WHERE status IN ('open','acknowledged') AND lower(kind)=lower(?1) ORDER BY id")?;
+        let mut st = c.prepare(&format!("SELECT id, title FROM issues WHERE lower(kind)=lower(?1) AND {candidate} ORDER BY id"))?;
         let candidates = st
-            .query_map([&kind], |row| {
+            .query_map(params![kind, repo], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -237,8 +265,8 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     let (id, new) = match existing {
         Some(id) => {
             c.execute(
-                "UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2), status='open' WHERE id=?1",
-                params![id, at],
+                "UPDATE issues SET count=count+1, last_seen=max(last_seen, ?2), status=iif(?3, status, 'open') WHERE id=?1",
+                params![id, at, suggestion],
             )?;
             (id, false)
         }
@@ -253,37 +281,51 @@ pub fn report(c: &Connection, r: &Value) -> rusqlite::Result<Value> {
     c.execute(
         "INSERT INTO occurrences(issue_id, at, host, agent, thread, cwd, repo, detail, workaround, model, effort, branch, worktree, pr)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-        params![id, at, s("host"), s("agent"), s("thread"), s("cwd"), s("repo"), s("detail"), s("workaround"), s("model"), s("effort"), s("branch"), s("worktree"), s("pr")],
+        params![id, at, s("host"), s("agent"), s("thread"), s("cwd"), repo, s("detail"), s("workaround"), s("model"), s("effort"), s("branch"), s("worktree"), s("pr")],
     )?;
-    let count: i64 = c.query_row("SELECT count FROM issues WHERE id=?1", [id], |r| r.get(0))?;
-    Ok(json!({"id": id, "new": new, "count": count}))
+    let (count, status): (i64, String) =
+        c.query_row("SELECT count, status FROM issues WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(json!({"id": id, "new": new, "count": count, "status": status}))
 }
 
-pub fn list(c: &Connection, status: Option<&str>, host: Option<&str>, search: Option<&str>) -> rusqlite::Result<Value> {
+#[derive(Default)]
+pub struct Filter {
+    pub suggestions: bool,
+    pub status: Option<String>,
+    pub host: Option<String>,
+    pub repo: Option<String>,
+    pub search: Option<String>,
+}
+
+pub fn list(c: &Connection, f: &Filter) -> rusqlite::Result<Value> {
     let mut st = c.prepare(
         "SELECT i.id, i.kind, i.title, i.status, i.count, i.first_seen, i.last_seen,
-                (SELECT group_concat(DISTINCT o.host) FROM occurrences o WHERE o.issue_id=i.id)
+                (SELECT group_concat(DISTINCT o.host) FROM occurrences o WHERE o.issue_id=i.id),
+                (SELECT group_concat(DISTINCT o.repo) FROM occurrences o WHERE o.issue_id=i.id)
          FROM issues i
          WHERE (?1 = 'all' OR i.status = ?1)
            AND (?2 IS NULL OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id AND o.host=?2))
            AND (?3 IS NULL OR i.title LIKE ?3 OR i.kind LIKE ?3 OR i.acknowledgement LIKE ?3 OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id
                 AND (o.detail LIKE ?3 OR o.workaround LIKE ?3 OR o.repo LIKE ?3 OR o.host LIKE ?3)))
+           AND (i.kind='suggestion') = ?4
+           AND (?5 IS NULL OR EXISTS(SELECT 1 FROM occurrences o WHERE o.issue_id=i.id
+                AND lower(?5) IN (lower(o.repo), lower(substr(o.repo, instr(o.repo,'/')+1)))))
          ORDER BY i.last_seen DESC LIMIT 200",
     )?;
-    let rows = st.query_map(params![status.unwrap_or("open"), host, search.filter(|s| !s.is_empty()).map(|s| format!("%{s}%"))], |r| {
+    let rows = st.query_map(params![f.status.as_deref().unwrap_or("open"), f.host, f.search.as_deref().filter(|s| !s.is_empty()).map(|s| format!("%{s}%")), f.suggestions, f.repo.as_deref().filter(|s| !s.is_empty())], |r| {
         Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "title": r.get::<_, String>(2)?,
             "status": r.get::<_, String>(3)?, "count": r.get::<_, i64>(4)?, "first_seen": r.get::<_, i64>(5)?,
-            "last_seen": r.get::<_, i64>(6)?, "hosts": r.get::<_, Option<String>>(7)?}))
+            "last_seen": r.get::<_, i64>(6)?, "hosts": r.get::<_, Option<String>>(7)?, "repos": r.get::<_, Option<String>>(8)?}))
     })?;
     Ok(Value::Array(rows.collect::<Result<_, _>>()?))
 }
 
-/// Every report, newest first, with the device it came from.
+/// Every problem report, newest first, with the device it came from.
 pub fn log(c: &Connection, host: Option<&str>, limit: i64) -> rusqlite::Result<Value> {
     let mut st = c.prepare(
         "SELECT o.issue_id, o.at, o.host, o.agent, o.thread, o.repo, o.detail, o.workaround, i.kind, i.title, i.status, o.model, o.effort, o.branch, o.worktree, o.pr
          FROM occurrences o JOIN issues i ON i.id = o.issue_id
-         WHERE (?1 IS NULL OR o.host = ?1) ORDER BY o.at DESC, o.id DESC LIMIT ?2",
+         WHERE i.kind<>'suggestion' AND (?1 IS NULL OR o.host = ?1) ORDER BY o.at DESC, o.id DESC LIMIT ?2",
     )?;
     let rows = st.query_map(params![host, limit.clamp(1, 1000)], |r| {
         let o = |i| r.get::<_, Option<String>>(i);
@@ -338,8 +380,8 @@ mod tests {
         let occurrence = json!({"title":"Android launcher stalled","kind":"setup"});
         let id = report(&c, &occurrence).unwrap()["id"].as_i64().unwrap();
         acknowledge(&c, id, "Checking launcher ownership").unwrap();
-        assert_eq!(list(&c, None, None, None).unwrap(), json!([]));
-        assert_eq!(list(&c, Some("all"), None, Some("ownership")).unwrap()[0]["id"], id);
+        assert_eq!(list(&c, &Filter::default()).unwrap(), json!([]));
+        assert_eq!(list(&c, &Filter { status: Some("all".into()), search: Some("ownership".into()), ..Default::default() }).unwrap()[0]["id"], id);
         assert_eq!(show(&c, id).unwrap()["status"], "acknowledged");
         assert_eq!(report(&c, &occurrence).unwrap()["id"], id);
         let reopened = show(&c, id).unwrap();
@@ -364,7 +406,7 @@ mod tests {
         assert_eq!(a["id"], b["id"]);
         assert_eq!(b["count"], 2);
         assert_eq!(b["new"], false);
-        let l = list(&c, None, Some("homebot"), None).unwrap();
+        let l = list(&c, &Filter { host: Some("homebot".into()), ..Default::default() }).unwrap();
         assert_eq!(l.as_array().unwrap().len(), 1);
         assert_eq!(l[0]["hosts"], "gpu,homebot");
         c.execute("UPDATE issues SET status='resolved'", [])
@@ -409,6 +451,47 @@ mod tests {
         )
         .unwrap();
         assert_ne!(first["id"], different_kind["id"]);
+    }
+
+    #[test]
+    fn suggestions_stay_apart_from_problems_and_merge_per_repo() {
+        let c = open(":memory:").unwrap();
+        let idea = |repo: &str| json!({"kind":"suggestion", "title":"Cache the persona seed between runs", "repo":repo});
+        let first = report(&c, &idea("acme/app")).unwrap();
+        assert_eq!(report(&c, &idea("acme/app")).unwrap()["id"], first["id"]);
+        let reworded = json!({"kind":"suggestion", "title":"cache persona seed between the runs", "repo":"acme/app"});
+        assert_eq!(report(&c, &reworded).unwrap()["id"], first["id"]);
+        assert_ne!(report(&c, &idea("acme/other")).unwrap()["id"], first["id"]);
+        let problem = report(&c, &json!({"kind":"tool", "title":"Cache the persona seed between runs", "repo":"acme/app"})).unwrap();
+
+        let problems = list(&c, &Filter { status: Some("all".into()), ..Default::default() }).unwrap();
+        assert_eq!(problems.as_array().unwrap().len(), 1);
+        assert_eq!(problems[0]["id"], problem["id"]);
+        assert_eq!(log(&c, None, 10).unwrap().as_array().unwrap().len(), 1);
+        for repo in ["acme/app", "App"] {
+            let ideas = list(&c, &Filter { suggestions: true, repo: Some(repo.into()), ..Default::default() }).unwrap();
+            assert_eq!(ideas.as_array().unwrap().len(), 1);
+            assert_eq!(ideas[0]["id"], first["id"]);
+            assert_eq!(ideas[0]["repos"], "acme/app");
+        }
+    }
+
+    #[test]
+    fn repeated_suggestion_keeps_its_decision() {
+        let c = open(":memory:").unwrap();
+        let idea = json!({"kind":"suggestion", "title":"Split the settings page"});
+        let id = report(&c, &idea).unwrap()["id"].as_i64().unwrap();
+        judge(&c, id, "declined", Some("Rewrite planned")).unwrap();
+        let again = report(&c, &idea).unwrap();
+        assert_eq!((&again["id"], &again["count"], &again["status"]), (&json!(id), &json!(2), &json!("declined")));
+        assert_eq!(list(&c, &Filter { suggestions: true, ..Default::default() }).unwrap(), json!([]));
+        assert_eq!(show(&c, id).unwrap()["acknowledgement"], "Rewrite planned");
+        judge(&c, id, "accepted", None).unwrap();
+        assert_eq!(report(&c, &idea).unwrap()["status"], "accepted");
+        assert!(acknowledge(&c, id, "not a problem").is_err());
+
+        let problem = report(&c, &json!({"kind":"tool", "title":"missing compiler"})).unwrap();
+        assert!(judge(&c, problem["id"].as_i64().unwrap(), "accepted", None).is_err());
     }
 
     #[test]
